@@ -4,17 +4,9 @@ on:
   workflow_call:
     inputs:
       version:
-        description: Version to update to.
+        description: Version to update to (X.Y.Z or X.Y.Z-p.N).
         required: true
         type: string
-      is_stable:
-        description: Whether this version is a stable (X.Y.Z) release.
-        required: true
-        type: boolean
-      is_active_major:
-        description: Whether this version targets the top lane (version.major >= highest stable major).
-        required: true
-        type: boolean
 
 permissions:
   contents: write
@@ -24,75 +16,84 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: 🔢 Parse major
-        id: ctx
-        shell: bash
-        run: |
-          set -euo pipefail
-          V="${{ inputs.version }}"
-          MAJOR="${V%%.*}"
-          if ! [[ "$MAJOR" =~ ^[0-9]+$ ]]; then
-            echo "::error::Cannot parse major from version '$V'"
-            exit 1
-          fi
-          echo "major=$MAJOR" >> "$GITHUB_OUTPUT"
-
       - name: 🛣️ Resolve lane
         id: lane
-        shell: bash
+        uses: actions/github-script@v9
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IS_STABLE: ${{ inputs.is_stable }}
-          IS_ACTIVE_MAJOR: ${{ inputs.is_active_major }}
-          MAJOR: ${{ steps.ctx.outputs.major }}
-        run: |
-          set -euo pipefail
-          REPO="${GITHUB_REPOSITORY}"
-          LANE_BRANCH="release/v${MAJOR}"
+          VERSION: ${{ inputs.version }}
+        with:
+          script: |
+            const version = process.env.VERSION;
+            const { owner, repo } = context.repo;
 
-          if [[ "$IS_ACTIVE_MAJOR" == "true" ]]; then
-            # Top lane: work on main; release branch is a mirror updated post-commit.
-            CHECKOUT_REF="main"
-            MIRROR_RELEASE_BRANCH=true
-          else
-            # Lower lane: work on release/v${MAJOR}; seed from latest v${MAJOR}.*.* tag if missing.
-            MIRROR_RELEASE_BRANCH=false
-            if gh api "repos/${REPO}/branches/${LANE_BRANCH}" --silent 2>/dev/null; then
-              CHECKOUT_REF="$LANE_BRANCH"
-            else
-              # Find most recent v${MAJOR}.*.* tag of any kind (stable or pre-release), by semver.
-              SEED_TAG=$(gh api --paginate "repos/${REPO}/git/refs/tags/v${MAJOR}." \
-                --jq '[.[] | .ref | sub("^refs/tags/"; "")] | .[]?' 2>/dev/null \
-                | grep -E "^v${MAJOR}\.[0-9]+\.[0-9]+(-.*)?$" \
-                | sort -V \
-                | tail -n1 || true)
+            // [major, minor, patch, preview]; a stable release has preview = Infinity.
+            const parse = (v) => {
+              const m = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-p\.(0|[1-9]\d*))?$/.exec(v);
+              return m && [+m[1], +m[2], +m[3], m[4] === undefined ? Infinity : +m[4]];
+            };
+            const compare = (a, b) => a.map((x, i) => x - b[i]).find((d) => d) ?? 0;
+            const highest = (list) => list.reduce((max, t) => (!max || compare(t.v, max.v) > 0 ? t : max), undefined);
+            const refs = (prefix) => github.paginate(github.rest.git.listMatchingRefs, { owner, repo, ref: prefix, per_page: 100 });
 
-              if [[ -z "$SEED_TAG" ]]; then
-                echo "::error::No release/${LANE_BRANCH} branch and no v${MAJOR}.*.* tag found. Operator must manually create the branch (git branch ${LANE_BRANCH} <commit>) and re-dispatch."
-                exit 1
-              fi
+            const v = parse(version);
+            if (!v) {
+              throw new Error(`Version '${version}' is not X.Y.Z or X.Y.Z-p.N.`);
+            }
+            const [major, minor] = v;
+            const lane = `release/v${major}.${minor}`;
 
-              echo "Seeding ${LANE_BRANCH} from ${SEED_TAG}."
-              SEED_SHA=$(gh api "repos/${REPO}/git/refs/tags/${SEED_TAG}" --jq '.object.sha')
-              # Tag may be annotated; resolve to commit SHA.
-              OBJ_TYPE=$(gh api "repos/${REPO}/git/refs/tags/${SEED_TAG}" --jq '.object.type')
-              if [[ "$OBJ_TYPE" == "tag" ]]; then
-                SEED_SHA=$(gh api "repos/${REPO}/git/tags/${SEED_SHA}" --jq '.object.sha')
-              fi
-              gh api "repos/${REPO}/git/refs" -f "ref=refs/heads/${LANE_BRANCH}" -f "sha=${SEED_SHA}" >/dev/null
-              CHECKOUT_REF="$LANE_BRANCH"
-            fi
-          fi
+            const tags = (await refs('tags/v'))
+              .map((r) => ({ v: parse(r.ref.slice('refs/tags/v'.length)), object: r.object }))
+              .filter((t) => t.v);
+            const branches = await refs(`heads/release/v${major}.`);
+            const branch = (m) => branches.find((r) => r.ref === `refs/heads/release/v${major}.${m}`);
+            const tagsOf = (m) => tags.filter((t) => t.v[0] === major && t.v[1] === m);
 
-          echo "checkout_ref=$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
-          echo "lane_branch=$LANE_BRANCH" >> "$GITHUB_OUTPUT"
-          echo "mirror_release_branch=$MIRROR_RELEASE_BRANCH" >> "$GITHUB_OUTPUT"
+            if (!branch(minor)) {
+              // Base: highest vX.Y.* tag below the version, else the nearest lower
+              // minor's lane tip or highest tag. New majors are cut by hand.
+              let base = highest(tagsOf(minor).filter((t) => compare(t.v, v) < 0))?.object;
+              for (let m = minor - 1; !base && m >= 0; m--) {
+                base = branch(m)?.object ?? highest(tagsOf(m))?.object;
+              }
+              if (!base) {
+                throw new Error(`No base for ${lane} in major ${major}. A new major is cut by hand.`);
+              }
+              const sha = base.type === 'tag'
+                ? (await github.rest.git.getTag({ owner, repo, tag_sha: base.sha })).data.object.sha
+                : base.sha;
+              try {
+                await github.rest.git.createRef({ owner, repo, ref: `refs/heads/${lane}`, sha });
+                core.info(`Created ${lane} at ${sha}.`);
+              } catch (e) {
+                if (e.status !== 422) throw e;
+                core.info(`${lane} was created concurrently.`);
+              }
+            }
+
+            const { data } = await github.rest.repos.getContent({ owner, repo, path: 'package.json', ref: lane });
+            const current = JSON.parse(Buffer.from(data.content, 'base64').toString()).version;
+            const c = parse(current);
+            if (!c || compare(v, c) <= 0) {
+              throw new Error(`Version ${version} is not greater than ${lane}'s current version ${current}.`);
+            }
+
+            const stable = v[3] === Infinity;
+            const higherStable = (t) => t.v[3] === Infinity && compare(t.v, v) > 0;
+            core.setOutput('lane', lane);
+            core.setOutput('major', String(major));
+            core.setOutput('minor', String(minor));
+            core.setOutput('stable', String(stable));
+            core.setOutput('highest_in_minor', String(stable && !tagsOf(minor).some(higherStable)));
+            core.setOutput('highest_in_major', String(stable && !tags.some((t) => t.v[0] === major && higherStable(t))));
+            core.setOutput('latest', String(stable && !tags.some(higherStable)));
 
       - name: 📥 Checkout
         uses: actions/checkout@v6
         with:
-          ref: ${{ steps.lane.outputs.checkout_ref }}
+          ref: ${{ steps.lane.outputs.lane }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: 🧰 Enable Corepack
         run: |
@@ -126,7 +127,7 @@ jobs:
       - name: 📝 Update README band
         shell: bash
         env:
-          MAJOR: ${{ steps.ctx.outputs.major }}
+          MAJOR: ${{ steps.lane.outputs.major }}
         run: |
           set -euo pipefail
           if [[ ! -f README.md ]]; then
@@ -159,46 +160,38 @@ jobs:
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           commit_message: "Update Nitro CLI to ${{ inputs.version }}"
-
-      - name: 🪞 Mirror release branch (top lane)
-        if: steps.lane.outputs.mirror_release_branch == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          LANE_BRANCH: ${{ steps.lane.outputs.lane_branch }}
-          NEW_SHA: ${{ steps.commit.outputs.sha || github.sha }}
-        run: |
-          set -euo pipefail
-          REPO="${GITHUB_REPOSITORY}"
-          if gh api "repos/${REPO}/git/refs/heads/${LANE_BRANCH}" --silent 2>/dev/null; then
-            gh api -X PATCH "repos/${REPO}/git/refs/heads/${LANE_BRANCH}" \
-              -f "sha=${NEW_SHA}" -F "force=true" >/dev/null
-            echo "Force-set ${LANE_BRANCH} to ${NEW_SHA}."
-          else
-            gh api "repos/${REPO}/git/refs" \
-              -f "ref=refs/heads/${LANE_BRANCH}" -f "sha=${NEW_SHA}" >/dev/null
-            echo "Created ${LANE_BRANCH} at ${NEW_SHA}."
-          fi
+          branch: ${{ steps.lane.outputs.lane }}
 
       - name: 🏷️ Tag full version
-        uses: ChilliCream/create-signed-tag@92fa4bc1042b3d5107ee3e240df179952f225887
+        uses: ChilliCream/create-signed-tag@305574048e9b917846aa93aa8b23ba258533dd7e
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           tag: v${{ inputs.version }}
-          sha: ${{ steps.commit.outputs.sha || github.sha }}
+          sha: ${{ steps.commit.outputs.sha }}
+          force: "false"
 
-      - name: 🏷️ Tag major version
-        if: inputs.is_stable
-        uses: ChilliCream/create-signed-tag@92fa4bc1042b3d5107ee3e240df179952f225887
+      - name: 🏷️ Tag minor version
+        if: steps.lane.outputs.highest_in_minor == 'true'
+        uses: ChilliCream/create-signed-tag@305574048e9b917846aa93aa8b23ba258533dd7e
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          tag: v${{ steps.ctx.outputs.major }}
-          sha: ${{ steps.commit.outputs.sha || github.sha }}
+          tag: v${{ steps.lane.outputs.major }}.${{ steps.lane.outputs.minor }}
+          sha: ${{ steps.commit.outputs.sha }}
+
+      - name: 🏷️ Tag major version
+        if: steps.lane.outputs.highest_in_major == 'true'
+        uses: ChilliCream/create-signed-tag@305574048e9b917846aa93aa8b23ba258533dd7e
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          tag: v${{ steps.lane.outputs.major }}
+          sha: ${{ steps.commit.outputs.sha }}
 
       - name: 🚀 Create GitHub release
-        if: inputs.is_stable
+        if: steps.lane.outputs.stable == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          LATEST: ${{ steps.lane.outputs.latest }}
         shell: bash
         run: |
           TAG="v${{ inputs.version }}"
@@ -210,4 +203,5 @@ jobs:
 
           gh release create "$TAG" \
             --title "$TAG" \
-            --verify-tag
+            --verify-tag \
+            --latest="$LATEST"
