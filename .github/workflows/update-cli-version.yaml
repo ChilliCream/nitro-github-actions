@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       version:
-        description: Version to update to (X.Y.Z or X.Y.Z-p.N).
+        description: Version to update to (X.Y.Z, X.Y.Z-p.N[.M], or X.Y.Z-rc.N[.M]).
         required: true
         type: string
 
@@ -26,10 +26,21 @@ jobs:
             const version = process.env.VERSION;
             const { owner, repo } = context.repo;
 
-            // [major, minor, patch, preview]; a stable release has preview = Infinity.
+            // [major, minor, patch, kind, N, M + 1 or 0 without .M]: previews sort below release candidates,
+            // which sort below the stable release.
+            const previewKind = 0;
+            const releaseCandidateKind = 1;
+            const stableKind = 2;
             const parse = (v) => {
-              const m = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-p\.(0|[1-9]\d*))?$/.exec(v);
-              return m && [+m[1], +m[2], +m[3], m[4] === undefined ? Infinity : +m[4]];
+              const m = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(p|rc)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?)?$/.exec(v);
+              if (!m) {
+                return null;
+              }
+              if (m[4] === undefined) {
+                return [+m[1], +m[2], +m[3], stableKind, 0, 0];
+              }
+              const kind = m[4] === 'rc' ? releaseCandidateKind : previewKind;
+              return [+m[1], +m[2], +m[3], kind, +m[5], m[6] === undefined ? 0 : +m[6] + 1];
             };
             const compare = (a, b) => a.map((x, i) => x - b[i]).find((d) => d) ?? 0;
             const highest = (list) => list.reduce((max, t) => (!max || compare(t.v, max.v) > 0 ? t : max), undefined);
@@ -37,7 +48,7 @@ jobs:
 
             const v = parse(version);
             if (!v) {
-              throw new Error(`Version '${version}' is not X.Y.Z or X.Y.Z-p.N.`);
+              throw new Error(`Version '${version}' is not X.Y.Z, X.Y.Z-p.N[.M], or X.Y.Z-rc.N[.M].`);
             }
             const [major, minor] = v;
             const lane = `release/v${major}.${minor}`;
@@ -78,8 +89,8 @@ jobs:
               throw new Error(`Version ${version} is not greater than ${lane}'s current version ${current}.`);
             }
 
-            const stable = v[3] === Infinity;
-            const higherStable = (t) => t.v[3] === Infinity && compare(t.v, v) > 0;
+            const stable = v[3] === stableKind;
+            const higherStable = (t) => t.v[3] === stableKind && compare(t.v, v) > 0;
             core.setOutput('lane', lane);
             core.setOutput('major', String(major));
             core.setOutput('minor', String(minor));
